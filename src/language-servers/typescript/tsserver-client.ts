@@ -4,10 +4,62 @@
  */
 
 import { type ChildProcess, spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { MessageParser } from './message-parser.js';
+
+/**
+ * Resolve tsserver.js robustly. Prefer the target project's own TypeScript (so
+ * the language service matches the project's TS version); fall back to the
+ * TypeScript bundled with this package. The previous implementation resolved
+ * `node_modules/typescript/lib/tsserver.js` relative to the current working
+ * directory with no fallback, which silently broke (tsserver exits with code 1,
+ * then every request times out after 30s) whenever the project had no local
+ * TypeScript install — e.g. a fresh git worktree, a pnpm/Yarn-PnP layout, or a
+ * Deno/Bun project.
+ */
+function resolveTsserverPath(projectPath: string): string {
+  const fromRequire = (req: NodeRequire): string => {
+    const pkgJson = req.resolve('typescript/package.json');
+    return resolve(dirname(pkgJson), 'lib/tsserver.js');
+  };
+
+  const candidates: string[] = [];
+
+  // 1. The project's own TypeScript.
+  try {
+    candidates.push(
+      fromRequire(createRequire(resolve(projectPath, 'package.json'))),
+    );
+  } catch {
+    // no project-local TypeScript; fall through
+  }
+
+  // 2. The TypeScript bundled with this package.
+  try {
+    candidates.push(fromRequire(createRequire(import.meta.url)));
+  } catch {
+    // bundled TypeScript missing; fall through
+  }
+
+  // 3. Legacy cwd-relative location, kept as a last resort.
+  candidates.push(resolve('node_modules/typescript/lib/tsserver.js'));
+
+  const found = candidates.find((p) => existsSync(p));
+  if (!found) {
+    throw new Error(
+      `Could not locate tsserver.js. Looked in:\n${candidates
+        .map((p) => `  - ${p}`)
+        .join(
+          '\n',
+        )}\n\nInstall TypeScript in the project, or reinstall this server so its bundled TypeScript is available.`,
+    );
+  }
+  return found;
+}
 
 export interface RefactorResult {
   success: boolean;
@@ -70,7 +122,8 @@ export class TypeScriptServer {
       throw new Error('TypeScript server is already running');
     }
 
-    const tsserverPath = resolve('node_modules/typescript/lib/tsserver.js');
+    const tsserverPath = resolveTsserverPath(projectPath);
+    logger.debug({ tsserverPath }, 'Resolved tsserver');
 
     this.process = spawn('node', [tsserverPath], {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -78,6 +131,11 @@ export class TypeScriptServer {
       env: {
         ...process.env,
       },
+    });
+
+    this.process.on('error', (err) => {
+      logger.error({ err }, 'Failed to spawn tsserver process');
+      this.running = false;
     });
 
     this.process.stdout?.setEncoding('utf8');
