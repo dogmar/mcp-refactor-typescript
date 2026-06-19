@@ -3,7 +3,7 @@
  * Communicates with tsserver using its native protocol for full project awareness
  */
 
-import { type ChildProcess, spawn } from 'node:child_process';
+import { type ChildProcess, execSync, spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -11,54 +11,86 @@ import { dirname, resolve } from 'node:path';
 import { logger } from '../../utils/logger.js';
 import { MessageParser } from './message-parser.js';
 
+let cachedGlobalNodeModules: string | null | undefined;
+
+/** Locate the global `node_modules` directory (`npm root -g`), cached per process. */
+function globalNodeModules(): string | null {
+  if (cachedGlobalNodeModules !== undefined) return cachedGlobalNodeModules;
+  try {
+    const root = execSync('npm root -g', {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 5000,
+    }).trim();
+    cachedGlobalNodeModules = root || null;
+  } catch {
+    cachedGlobalNodeModules = null;
+  }
+  return cachedGlobalNodeModules;
+}
+
 /**
- * Resolve tsserver.js robustly. Prefer the target project's own TypeScript (so
- * the language service matches the project's TS version); fall back to the
- * TypeScript bundled with this package. The previous implementation resolved
- * `node_modules/typescript/lib/tsserver.js` relative to the current working
- * directory with no fallback, which silently broke (tsserver exits with code 1,
- * then every request times out after 30s) whenever the project had no local
- * TypeScript install — e.g. a fresh git worktree, a pnpm/Yarn-PnP layout, or a
- * Deno/Bun project.
+ * Resolve tsserver.js robustly, trying these locations in order:
+ *   1. the target project's own TypeScript (matches the project's TS version),
+ *   2. a globally-installed TypeScript (`npm install -g typescript`),
+ *   3. the TypeScript bundled with this package,
+ *   4. the legacy cwd-relative location.
+ *
+ * The previous implementation resolved `node_modules/typescript/lib/tsserver.js`
+ * relative to the current working directory with no fallback, which silently
+ * broke (tsserver exits with code 1, then every request times out after 30s)
+ * whenever the project had no local TypeScript install — e.g. a fresh git
+ * worktree, a pnpm/Yarn-PnP layout, or a Deno/Bun project.
  */
 function resolveTsserverPath(projectPath: string): string {
-  const fromRequire = (req: NodeRequire): string => {
-    const pkgJson = req.resolve('typescript/package.json');
-    return resolve(dirname(pkgJson), 'lib/tsserver.js');
-  };
+  const tsserverFrom = (typescriptPkgJson: string): string =>
+    resolve(dirname(typescriptPkgJson), 'lib/tsserver.js');
 
-  const candidates: string[] = [];
+  const strategies: Array<() => string | null> = [
+    // 1. The target project's own TypeScript.
+    () => {
+      try {
+        const req = createRequire(resolve(projectPath, 'package.json'));
+        return tsserverFrom(req.resolve('typescript/package.json'));
+      } catch {
+        return null;
+      }
+    },
+    // 2. A globally-installed TypeScript.
+    () => {
+      const root = globalNodeModules();
+      if (!root) return null;
+      const pkgJson = resolve(root, 'typescript', 'package.json');
+      return existsSync(pkgJson) ? tsserverFrom(pkgJson) : null;
+    },
+    // 3. The TypeScript bundled with this package.
+    () => {
+      try {
+        const req = createRequire(import.meta.url);
+        return tsserverFrom(req.resolve('typescript/package.json'));
+      } catch {
+        return null;
+      }
+    },
+    // 4. Legacy cwd-relative location, kept as a last resort.
+    () => resolve('node_modules/typescript/lib/tsserver.js'),
+  ];
 
-  // 1. The project's own TypeScript.
-  try {
-    candidates.push(
-      fromRequire(createRequire(resolve(projectPath, 'package.json'))),
-    );
-  } catch {
-    // no project-local TypeScript; fall through
+  const tried: string[] = [];
+  for (const strategy of strategies) {
+    const candidate = strategy();
+    if (!candidate) continue;
+    tried.push(candidate);
+    if (existsSync(candidate)) return candidate;
   }
 
-  // 2. The TypeScript bundled with this package.
-  try {
-    candidates.push(fromRequire(createRequire(import.meta.url)));
-  } catch {
-    // bundled TypeScript missing; fall through
-  }
-
-  // 3. Legacy cwd-relative location, kept as a last resort.
-  candidates.push(resolve('node_modules/typescript/lib/tsserver.js'));
-
-  const found = candidates.find((p) => existsSync(p));
-  if (!found) {
-    throw new Error(
-      `Could not locate tsserver.js. Looked in:\n${candidates
-        .map((p) => `  - ${p}`)
-        .join(
-          '\n',
-        )}\n\nInstall TypeScript in the project, or reinstall this server so its bundled TypeScript is available.`,
-    );
-  }
-  return found;
+  throw new Error(
+    `Could not locate tsserver.js. Looked in:\n${tried
+      .map((p) => `  - ${p}`)
+      .join('\n')}\n\nInstall TypeScript in the project or globally ` +
+      '(`npm install -g typescript`), or reinstall this server so its bundled ' +
+      'TypeScript is available.',
+  );
 }
 
 export interface RefactorResult {
